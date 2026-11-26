@@ -25,5 +25,5 @@ An interactive, multi-grid pathfinding visualizer and benchmarking tool built wi
 
 1. **Clone the repository:**
    ```bash
-   git clone [https://github.com/ElnazTJ/Pathfinding-Lab-Visualizer.git](https://github.com/ElnazTJ/Pathfinding-Lab-Visualizer.git)
+   git clone https://github.com/ElnazTJ/Pathfinding-Lab-Visualizer.git
    cd Pathfinding-Lab-Visualizer
