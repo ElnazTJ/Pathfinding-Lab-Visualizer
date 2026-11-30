@@ -349,7 +349,8 @@ class BidirectionalSearch:
     Both sides are complete A* searches (octile is consistent and the grid graph is symmetric).
     The searches only meet through `best` (the cheapest start->goal cost seen through any node
     labelled by both sides). Because min f of either open list is a lower bound on the optimal
-    cost, stopping as soon as both lower bounds reach `best` guarantees an optimal path.
+    cost, stopping as soon as EITHER lower bound reaches `best` guarantees an optimal path
+    (waiting for both only makes the search expand extra nodes for nothing).
     (Stopping at the first node touched by both searches would NOT be optimal.)
     """
 
@@ -386,7 +387,7 @@ class BidirectionalSearch:
         if top_f == math.inf or top_b == math.inf:
             return True  # one side explored everything it can reach: path found, or none exists
         return self.best < math.inf and (
-            top_f >= self.best - self.EPS and top_b >= self.best - self.EPS
+            top_f >= self.best - self.EPS or top_b >= self.best - self.EPS
         )
 
     def step(self, grid, rows, cols):
@@ -441,9 +442,6 @@ class BidirectionalSearch:
         while curr != self.goal:  # meet -> goal through the backward tree
             curr = self.came_from[1][curr]
             cells.append(curr)
-
-        if self.meet == self.goal and self.start != self.goal:
-            cells.append(self.goal)
 
         cost = 0.0
         prev = self.start
