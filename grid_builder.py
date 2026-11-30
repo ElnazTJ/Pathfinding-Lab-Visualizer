@@ -12,9 +12,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from pathfinding_algorithms import (
+    BidirectionalSearch,
     get_8_neighbors,
     get_jps_successors,
-    heuristic_octile,
+    reconstruct_path,
+    sample_polyline,
+    search_heuristic,
+    search_priority,
+    theta_star_parent,
+    theta_waypoints,
 )
 
 # Open the window centered on the screen
@@ -49,8 +55,11 @@ START_COLOR = (16, 185, 129)
 END_COLOR = (239, 68, 68)
 OPEN_COLOR = (125, 211, 252)
 CLOSED_COLOR = (165, 180, 252)
+OPEN_B_COLOR = (251, 207, 232)    # Bidirectional A*: search coming from the goal
+CLOSED_B_COLOR = (249, 168, 212)
 SCAN_COLOR = (224, 242, 254)
 PATH_COLOR = (245, 158, 11)
+PATH_OUTLINE_COLOR = (180, 83, 9)
 JUMP_DOT_COLOR = (30, 58, 138)
 
 SIDEBAR_BG = (15, 23, 42)
@@ -67,13 +76,24 @@ BTN_RED_HOVER = (239, 68, 68)
 BTN_MAX = (51, 65, 85)
 BTN_MAX_HOVER = (71, 85, 105)
 
-ALGO_LIST = ["Standard A*", "Weighted A*", "JPS", "Dijkstra"]
+ALGO_LIST = [
+    "Standard A*", "Weighted A*", "JPS", "Dijkstra",
+    "Theta*", "Bidirectional A*", "Greedy Best-First",
+]
 ALGO_ITEMS = [
     ("1", "Standard A*"),
     ("2", "Weighted A*"),
     ("3", "JPS"),
     ("4", "Dijkstra"),
+    ("5", "Theta*"),
+    ("6", "Bidirectional A*"),
+    ("7", "Greedy Best-First"),
 ]
+KEY_TO_ALGO = {getattr(pygame, f"K_{key}"): name for key, name in ALGO_ITEMS}
+# Short names for the small header badge in multi-grid mode
+SHORT_NAMES = {"Bidirectional A*": "Bidir. A*", "Greedy Best-First": "Greedy BFS"}
+# Wrapped names for the bar-chart x axis
+CHART_NAMES = {"Bidirectional A*": "Bidirectional\nA*", "Greedy Best-First": "Greedy\nBest-First"}
 LAYOUT_MODES = [(1, "1 Grid"), (2, "2 Grids"), (4, "4 Grids")]
 
 
@@ -193,7 +213,7 @@ def clear_search_on_grid(grid):
     for row in grid:
         for cell in row:
             cell.is_jump_point = False
-            if cell.state in ("OPEN", "CLOSED", "SCAN", "PATH"):
+            if cell.state in ("OPEN", "CLOSED", "OPEN_B", "CLOSED_B", "SCAN", "PATH"):
                 cell.state = "EMPTY"
 
 
@@ -232,37 +252,16 @@ def build_instances(base_grid, start_pos, end_pos, algo_names):
             "cat_mode": "think",
             "cat_pos": start_pos,
             "path_cells": [],
+            "path_line": [],   # Theta*: corner points of the any-angle line (drawn as a free line)
             "path_idx": 0,
-            "t_start": time.perf_counter(),
+            "bi": BidirectionalSearch(start_pos, end_pos)
+            if (algo == "Bidirectional A*" and start_pos and end_pos) else None,
+            "compute_ms": 0.0,
         })
     return instances
 
 
-def build_final_path_cells(came_from, start_pos, end_pos, is_jps):
-    curr = end_pos
-    total_cost = 0.0
-    cells = []
-    while curr in came_from:
-        prev = came_from[curr]
-        total_cost += heuristic_octile(prev, curr)
-        if is_jps:
-            r1, c1 = prev
-            r2, c2 = curr
-            tr, tc = r2, c2
-            while (tr, tc) != (r1, c1):
-                cells.append((tr, tc))
-                dr = 0 if tr == r1 else (1 if r1 > tr else -1)
-                dc = 0 if tc == c1 else (1 if c1 > tc else -1)
-                tr += dr
-                tc += dc
-        else:
-            cells.append(curr)
-        curr = prev
-    cells.reverse()
-    return cells, total_cost
-
-
-def step_instance(inst, start_pos, end_pos):
+def _advance_instance(inst, start_pos, end_pos):
     """Advance one step of the algorithm and transition cat state between think, walk, and dance"""
     if inst["done"]:
         return
@@ -275,13 +274,40 @@ def step_instance(inst, start_pos, end_pos):
         inst["cat_mode"] = "walk"
         if inst["path_idx"] < len(inst["path_cells"]):
             r, c = inst["path_cells"][inst["path_idx"]]
-            if (r, c) not in (start_pos, end_pos):
+            # Theta* draws a free line instead of painting squares
+            if not inst["path_line"] and (r, c) not in (start_pos, end_pos):
                 grid[r][c].state = "PATH"
             inst["cat_pos"] = (r, c)
             inst["path_idx"] += 1
         else:
             inst["cat_pos"] = end_pos
             inst["cat_mode"] = "dance"
+            inst["done"] = True
+        return
+
+    # Bidirectional A* keeps its own two open lists, so it has its own step
+    if algo == "Bidirectional A*":
+        bi = inst["bi"]
+        if bi is None:
+            inst["done"] = True
+            return
+
+        searching = bi.step(grid, ROWS, COLS) is not None
+        inst["expanded"] = bi.expanded
+        if searching:
+            return
+
+        # Search is over: either a path was found or none exists
+        cost, cells = bi.build_path()
+        inst["cost"] = cost
+        inst["path_cells"] = cells
+        if cells:
+            inst["cat_mode"] = "walk"
+        elif bi.meet is not None:  # start == goal
+            inst["cat_pos"] = end_pos
+            inst["cat_mode"] = "dance"
+            inst["done"] = True
+        else:  # no path
             inst["done"] = True
         return
 
@@ -293,7 +319,6 @@ def step_instance(inst, start_pos, end_pos):
         if current not in closed_set:
             break
     else:
-        inst["time_ms"] = (time.perf_counter() - inst["t_start"]) * 1000
         inst["done"] = True
         return
 
@@ -301,10 +326,13 @@ def step_instance(inst, start_pos, end_pos):
     inst["expanded"] += 1
 
     if current == end_pos:
-        inst["time_ms"] = (time.perf_counter() - inst["t_start"]) * 1000
-        cells, cost = build_final_path_cells(
-            inst["came_from"], start_pos, end_pos, is_jps=(algo == "JPS")
+        cost, cells = reconstruct_path(
+            grid, inst["came_from"], start_pos, end_pos, ROWS, COLS, algo
         )
+        if algo == "Theta*":
+            # Keep only the corner points; the cat walks along the straight segments between them
+            inst["path_line"] = theta_waypoints(inst["came_from"], start_pos, end_pos)
+            cells = sample_polyline(inst["path_line"], 1.0)
         inst["cost"] = cost
         inst["path_cells"] = cells
         if cells:
@@ -329,35 +357,71 @@ def step_instance(inst, start_pos, end_pos):
     for neighbor, step_cost in next_nodes:
         if neighbor in closed_set:
             continue
-        tentative_g = inst["g_score"][current] + step_cost
-        if tentative_g < inst["g_score"].get(neighbor, float("inf")):
-            inst["came_from"][neighbor] = current
-            inst["g_score"][neighbor] = tentative_g
-            h = heuristic_octile(neighbor, end_pos)
 
-            if algo == "Standard A*":
-                f = tentative_g + h
-            elif algo == "Weighted A*":
-                f = tentative_g + 2.2 * h
-            elif algo == "JPS":
-                f = tentative_g + h
+        parent_node = current
+        tentative_g = inst["g_score"][current] + step_cost
+        if algo == "Theta*":
+            parent_node, tentative_g = theta_star_parent(
+                grid, inst["came_from"], inst["g_score"], current, neighbor, step_cost, ROWS, COLS
+            )
+
+        if tentative_g < inst["g_score"].get(neighbor, float("inf")):
+            inst["came_from"][neighbor] = parent_node
+            inst["g_score"][neighbor] = tentative_g
+            h = search_heuristic(algo, neighbor, end_pos)
+            f = search_priority(algo, tentative_g, h)
+
+            if algo == "JPS":
                 grid[neighbor[0]][neighbor[1]].is_jump_point = True
-            elif algo == "Dijkstra":
-                f = tentative_g
 
             inst["counter"] += 1
             heapq.heappush(open_heap, (f, inst["counter"], neighbor))
             if neighbor != end_pos:
                 grid[neighbor[0]][neighbor[1]].state = "OPEN"
 
-    inst["time_ms"] = (time.perf_counter() - inst["t_start"]) * 1000
+
+def step_instance(inst, start_pos, end_pos):
+    """
+    Advance one step and accumulate ONLY the algorithm's own compute time in inst["time_ms"].
+    Rendering, the per-frame delay and the cat-walking animation are not counted
+    (same rule as Stopwatch in pathfinding_algorithms.py).
+    """
+    if inst["done"]:
+        return
+    searching = not inst["path_cells"]  # once the path exists, steps are only animation
+    t0 = time.perf_counter()
+    _advance_instance(inst, start_pos, end_pos)
+    if searching:
+        inst["compute_ms"] += (time.perf_counter() - t0) * 1000
+        inst["time_ms"] = inst["compute_ms"]
+
+
+def format_ms(ms):
+    """Readable duration with the right unit: values from 1000 ms up are shown in seconds"""
+    if ms >= 1000:
+        return f"{ms / 1000:.2f} s"
+    if ms >= 100:
+        return f"{ms:.0f} ms"
+    if ms >= 10:
+        return f"{ms:.1f} ms"
+    return f"{ms:.2f} ms"
+
+
+def time_label(inst):
+    """Execution time text. While the search is still animating we show '...', because the
+    animation runs at ~25 ms per frame (seconds of wall time) while the algorithm itself
+    needs only a few ms in total, so a live counter would look like it is counting seconds."""
+    finished = bool(inst["path_cells"]) or inst["done"]
+    if inst["expanded"] > 0 and not finished:
+        return "..."
+    return format_ms(inst["time_ms"])
 
 
 def generate_comparison_chart_surface(instances, target_w, target_h):
     labels = []
     for i, inst in enumerate(instances):
-        lbl = inst["algo"]
-        if sum(1 for x in instances if x["algo"] == lbl) > 1:
+        lbl = CHART_NAMES.get(inst["algo"], inst["algo"])
+        if sum(1 for x in instances if x["algo"] == inst["algo"]) > 1:
             lbl = f"{lbl}\n(Grid {i + 1})"
         labels.append(lbl)
 
@@ -439,17 +503,17 @@ def get_ui_layout(win):
     layout_rects = {}
     btn_w = (SIDEBAR_WIDTH - 44) // 3
     for i, (count, _) in enumerate(LAYOUT_MODES):
-        layout_rects[count] = pygame.Rect(grid_w + 18 + i * (btn_w + 4), 192, btn_w, 30)
+        layout_rects[count] = pygame.Rect(grid_w + 18 + i * (btn_w + 4), 170, btn_w, 26)
 
     algo_rects = {}
     for idx, (_, name) in enumerate(ALGO_ITEMS):
-        algo_rects[name] = pygame.Rect(grid_w + 18, 250 + idx * 35, SIDEBAR_WIDTH - 36, 30)
+        algo_rects[name] = pygame.Rect(grid_w + 18, 222 + idx * 29, SIDEBAR_WIDTH - 36, 26)
 
-    run_rect = pygame.Rect(grid_w + 18, 400, SIDEBAR_WIDTH - 36, 36)
-    chart_rect = pygame.Rect(grid_w + 18, 444, SIDEBAR_WIDTH - 36, 34)
-    reset_rect = pygame.Rect(grid_w + 18, 486, (SIDEBAR_WIDTH - 44) // 2, 30)
-    undo_rect = pygame.Rect(grid_w + 26 + (SIDEBAR_WIDTH - 44) // 2, 486, (SIDEBAR_WIDTH - 44) // 2, 30)
-    clear_rect = pygame.Rect(grid_w + 18, 524, SIDEBAR_WIDTH - 36, 30)
+    run_rect = pygame.Rect(grid_w + 18, 428, SIDEBAR_WIDTH - 36, 34)
+    chart_rect = pygame.Rect(grid_w + 18, 466, SIDEBAR_WIDTH - 36, 30)
+    reset_rect = pygame.Rect(grid_w + 18, 502, (SIDEBAR_WIDTH - 44) // 2, 28)
+    undo_rect = pygame.Rect(grid_w + 26 + (SIDEBAR_WIDTH - 44) // 2, 502, (SIDEBAR_WIDTH - 44) // 2, 28)
+    clear_rect = pygame.Rect(grid_w + 18, 534, SIDEBAR_WIDTH - 36, 26)
 
     return {
         "W": w,
@@ -522,6 +586,8 @@ def draw_single_viewport(win, vp_rect, inst, has_header, start_pos, end_pos):
         "WALL": WALL_COLOR,
         "OPEN": OPEN_COLOR,
         "CLOSED": CLOSED_COLOR,
+        "OPEN_B": OPEN_B_COLOR,
+        "CLOSED_B": CLOSED_B_COLOR,
         "SCAN": SCAN_COLOR,
         "PATH": PATH_COLOR,
     }
@@ -537,10 +603,10 @@ def draw_single_viewport(win, vp_rect, inst, has_header, start_pos, end_pos):
 
         header_btn_rect = pygame.Rect(vp_rect.x + 8, vp_rect.y + 4, 138, 26)
         pygame.draw.rect(win, CARD_ACTIVE, header_btn_rect, border_radius=5)
-        algo_lbl = FONT_SMALL.render(f"{inst['algo']}  ▾", True, WHITE)
+        algo_lbl = FONT_SMALL.render(f"{SHORT_NAMES.get(inst['algo'], inst['algo'])}  ▾", True, WHITE)
         win.blit(algo_lbl, (header_btn_rect.x + 8, header_btn_rect.y + 5))
 
-        stat_str = f"Exp: {inst['expanded']} | Cost: {inst['cost']:.1f} | {inst['time_ms']:.0f}ms"
+        stat_str = f"Exp: {inst['expanded']} | Cost: {inst['cost']:.1f} | {time_label(inst)}"
         stat_s = FONT_MONO.render(stat_str, True, ACCENT_CYAN)
         win.blit(stat_s, (vp_rect.right - stat_s.get_width() - 10, vp_rect.y + 9))
 
@@ -563,11 +629,23 @@ def draw_single_viewport(win, vp_rect, inst, has_header, start_pos, end_pos):
     for c in range(COLS + 1):
         pygame.draw.line(win, GRID_LINE, (ox + c * cell_s, oy), (ox + c * cell_s, oy + gh))
 
+    # Theta* path: one smooth line through the corner points, crossing squares freely
+    line = inst.get("path_line")
+    if line and len(line) >= 2:
+        pts = [(int(ox + (c + 0.5) * cell_s), int(oy + (r + 0.5) * cell_s)) for r, c in line]
+        lw = max(3, cell_s // 5)
+        for color, width in ((PATH_OUTLINE_COLOR, lw + 3), (PATH_COLOR, lw)):
+            pygame.draw.lines(win, color, False, pts, width)
+            for p in pts:  # round joints so corners have no gaps
+                pygame.draw.circle(win, color, p, width // 2)
+
     # Render the 3 cat meme states
     cat_pos = inst.get("cat_pos") if inst.get("cat_pos") is not None else start_pos
     if cat_pos is not None:
         cr, cc = cat_pos
-        cat_cell_rect = pygame.Rect(ox + cc * cell_s, oy + cr * cell_s, cell_s, cell_s)
+        # (cr, cc) may be fractional while the cat glides along a Theta* line
+        cat_cell_rect = pygame.Rect(0, 0, cell_s, cell_s)
+        cat_cell_rect.center = (int(ox + (cc + 0.5) * cell_s), int(oy + (cr + 0.5) * cell_s))
         mode = inst.get("cat_mode", "think")
 
         if mode == "dance" and end_pos is not None:
@@ -620,7 +698,7 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
     x_surf = FONT_BOLD.render("X", True, WHITE)
     win.blit(x_surf, x_surf.get_rect(center=close_rect.center))
 
-    stats_card = pygame.Rect(grid_w + 18, 56, SIDEBAR_WIDTH - 36, 110)
+    stats_card = pygame.Rect(grid_w + 18, 56, SIDEBAR_WIDTH - 36, 92)
     pygame.draw.rect(win, CARD_BG, stats_card, border_radius=8)
 
     if grid_count == 1:
@@ -628,10 +706,10 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
         stat_rows = [
             ("Nodes Expanded:", f"{inst0['expanded']}"),
             ("Path Cost:", f"{inst0['cost']:.2f}"),
-            ("Execution Time:", f"{inst0['time_ms']:.1f} ms"),
+            ("Execution Time:", time_label(inst0)),
         ]
         for i, (label, val) in enumerate(stat_rows):
-            y_pos = 66 + i * 31
+            y_pos = 63 + i * 27
             lbl_s = FONT_REG.render(label, True, TEXT_MUTED)
             val_s = FONT_MONO.render(val, True, ACCENT_CYAN)
             win.blit(lbl_s, (grid_w + 30, y_pos))
@@ -641,13 +719,13 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
         info2 = FONT_REG.render("Click each grid's top badge", True, TEXT_LIGHT)
         info3 = FONT_REG.render("to set algorithm, RUN, then", True, TEXT_LIGHT)
         info4 = FONT_REG.render("click Compare Chart [G]!", True, TEXT_MUTED)
-        win.blit(info1, (grid_w + 28, 64))
-        win.blit(info2, (grid_w + 28, 89))
-        win.blit(info3, (grid_w + 28, 109))
-        win.blit(info4, (grid_w + 28, 131))
+        win.blit(info1, (grid_w + 28, 62))
+        win.blit(info2, (grid_w + 28, 85))
+        win.blit(info3, (grid_w + 28, 104))
+        win.blit(info4, (grid_w + 28, 123))
 
     sec_layout = FONT_SMALL.render("VIEW LAYOUT [M]", True, TEXT_MUTED)
-    win.blit(sec_layout, (grid_w + 18, 174))
+    win.blit(sec_layout, (grid_w + 18, 152))
     for count, label in LAYOUT_MODES:
         r = ui["LAYOUTS"][count]
         active = (grid_count == count)
@@ -658,7 +736,7 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
         win.blit(t, t.get_rect(center=r.center))
 
     sec1 = FONT_SMALL.render("ALGORITHM", True, TEXT_MUTED)
-    win.blit(sec1, (grid_w + 18, 230))
+    win.blit(sec1, (grid_w + 18, 202))
 
     for key_num, name in ALGO_ITEMS:
         rect = ui["ALGOS"][name]
@@ -668,7 +746,7 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
         if is_selected:
             pygame.draw.rect(win, ACCENT_CYAN, rect, width=1, border_radius=6)
         txt = FONT_BOLD.render(f"[{key_num}]  {name}", True, WHITE if is_selected else TEXT_LIGHT)
-        win.blit(txt, (rect.x + 12, rect.y + 5))
+        win.blit(txt, (rect.x + 12, rect.y + 4))
 
     run_rect = ui["RUN"]
     run_bg = (217, 119, 6) if is_running else BTN_GREEN
@@ -699,7 +777,7 @@ def draw_canvas(win, instances, grid_count, is_running, is_fullscreen, chart_sur
     ]
     for i, g in enumerate(guide_lines):
         gs = FONT_REG.render(g, True, TEXT_MUTED)
-        win.blit(gs, (grid_w + 20, 562 + i * 18))
+        win.blit(gs, (grid_w + 20, 566 + i * 17))
 
     chart_close_rect = None
     if chart_surface is not None:
@@ -797,8 +875,6 @@ def main():
         if start_pos and end_pos:
             chart_surface = None
             rebuild()
-            for inst in instances:
-                inst["t_start"] = time.perf_counter()
             is_running = True
 
     while running:
@@ -892,21 +968,9 @@ def main():
                     cycle = {1: 2, 2: 4, 4: 1}
                     grid_count = cycle[grid_count]
                     rebuild()
-                elif event.key == pygame.K_1:
+                elif event.key in KEY_TO_ALGO:
                     grid_count = 1
-                    selected_algos[0] = "Standard A*"
-                    rebuild()
-                elif event.key == pygame.K_2:
-                    grid_count = 1
-                    selected_algos[0] = "Weighted A*"
-                    rebuild()
-                elif event.key == pygame.K_3:
-                    grid_count = 1
-                    selected_algos[0] = "JPS"
-                    rebuild()
-                elif event.key == pygame.K_4:
-                    grid_count = 1
-                    selected_algos[0] = "Dijkstra"
+                    selected_algos[0] = KEY_TO_ALGO[event.key]
                     rebuild()
                 elif event.key == pygame.K_SPACE:
                     start_race()
